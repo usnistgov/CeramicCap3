@@ -8,7 +8,7 @@ import time
 import mplwidget
 import numpy as np
 import CCConfig
-from Meas3 import Meas, reset_instruments, open_instruments, close_instruments
+from Meas3 import Meas, reset_instruments, open_instruments, close_instruments, _dbg
 from Tabwidget import MyTabWidget
 import CustomData
 import CircuitSetup
@@ -18,6 +18,7 @@ import analysismodule
 from PyQt5.QtCore import (
     QMutex,
     QThread,
+    QTimer,
     Qt,
     pyqtSignal)
 
@@ -202,6 +203,12 @@ class MainWindow(QMainWindow):
         self.statusBar.showMessage('Initializing instruments...', 0)
         threading.Thread(target=self._reset_bg, daemon=True).start()
 
+        self._last_log_time = time.time()
+        self._watchdog_fired = False
+        self.watchdog_timer = QTimer(self)
+        self.watchdog_timer.timeout.connect(self._checkWatchdog)
+        self.watchdog_timer.start(10000)  # check every 10 s
+
     def _reset_bg(self):
         reset_instruments()
         self.resetDone.emit()
@@ -246,7 +253,6 @@ class MainWindow(QMainWindow):
         self.max_step_frac = self.config.max_step_frac
         self.decay = self.config.decay
         self.alpha = self.config.alpha
-        self.force3vrange = self.config.force3vrange
         self.convergence_count = self.config.convergence_count
         self.Npts = self.config.nellipse
         if hasattr(self, 'progressBar'):
@@ -315,6 +321,7 @@ class MainWindow(QMainWindow):
             event.accept()
 
     def onNewData(self, MyData: CustomData.NPoints):
+        _dbg('onNewData: entered')
         old_rData = self.rData
         self.livePhasors = [[] for _ in range(4)]
         self.rData = MyData
@@ -327,7 +334,9 @@ class MainWindow(QMainWindow):
         self.meta_V1rb.append(self.rData.Res['V1rb_center'])
         self.meta_eta3.append(self.rData.Res['eta3_mean'])
 
+        _dbg('onNewData: calc_V1rb_best')
         V1rb_best = self.calc_V1rb_best(max_step_frac=self.max_step_frac)
+        _dbg('onNewData: calc_V1rb_best done')
         _v1bo_clamped = True   # conservative default: don't update C1_eff unless converged
         if V1rb_best is not None:
             if np.isfinite(V1rb_best.real) and np.isfinite(V1rb_best.imag):
@@ -363,10 +372,13 @@ class MainWindow(QMainWindow):
             self.warmup_count += 1
             if _converged:
                 self._freq_converged = True
+                _dbg('onNewData: allData.append')
                 self.allData.append(self.rData)
                 self.V1_learned[self.fsig] = self.V1
                 if not _v1bo_clamped:
+                    _dbg('onNewData: _update_C1_eff')
                     self._update_C1_eff()
+                    _dbg('onNewData: _update_C1_eff done')
                 c1eff_str = f'{self.C1_eff:.4e}' if self.C1_eff is not None else 'None'
                 clamp_str = ' [clamped—not updated]' if _v1bo_clamped else ''
                 self.myprint(f'  C1_eff={c1eff_str}{clamp_str}')
@@ -403,7 +415,9 @@ class MainWindow(QMainWindow):
                     self._prev_V1b = None
                     self.myprint(f"straight done at {self.fsig/1000:.4g} kHz — switching to cross")
                 else:                       # sw1 complete — save and advance
+                    _dbg('onNewData: saveData')
                     self.saveData(self.fsig)
+                    _dbg('onNewData: saveData done')
                     self.switch_normal = True
                     self.freqs_done += 1
                     self.freqprogresslabel.setText(f'{self.freqs_done}/{self.total_freqs} freq')
@@ -415,9 +429,14 @@ class MainWindow(QMainWindow):
                     if self.fsig == self.flist[-1]:
                         self.measuring = False
                     else:
+                        _dbg('onNewData: fp()')
                         self.fp()
+                        _dbg('onNewData: fp() done')
+        _dbg('onNewData: replot')
         self.replot()
+        _dbg('onNewData: replot done')
         old_rData.strip_raw()
+        _dbg('onNewData: done')
 
     def calcVsmall(self, f, V2=-5.9, R=50.0):
         C2 = self.C2
@@ -426,13 +445,14 @@ class MainWindow(QMainWindow):
         if f in self.Z1_learned:
             Z_C1 = self.Z1_learned[f]
         elif self.Z1_learned:
-            # No exact match — use nearest lower (or nearest overall) learned impedance.
-            # Adjacent log-spaced frequencies differ by ~1.26×, so this gives a much
-            # better starting point than the scalar C1_eff, especially at high frequencies
-            # where MLCC dispersion causes C1_eff to change rapidly between points.
-            lower_freqs = [k for k in self.Z1_learned if k <= f]
-            if lower_freqs:
-                f_near = max(lower_freqs)
+            # No exact match — use nearest higher (or nearest overall) learned impedance.
+            # The sweep runs high -> low, so the most recently measured neighbor is at a
+            # higher frequency. Adjacent log-spaced frequencies differ by ~1.26x, so this
+            # gives a much better starting point than the scalar C1_eff, especially at high
+            # frequencies where MLCC dispersion causes C1_eff to change rapidly between points.
+            higher_freqs = [k for k in self.Z1_learned if k >= f]
+            if higher_freqs:
+                f_near = min(higher_freqs)
             else:
                 f_near = min(self.Z1_learned.keys(), key=lambda k: abs(k - f))
             Z_C1 = self.Z1_learned[f_near]
@@ -529,6 +549,7 @@ class MainWindow(QMainWindow):
         self.goagain()
 
     def goagain(self):
+        _dbg('goagain: entered')
         if self.quit:
             if self._rm is not None:
                 close_instruments(self._rm, self._sg1, self._dvm)
@@ -543,7 +564,11 @@ class MainWindow(QMainWindow):
             target_nsamp = min(int(cur_fsamp), 160000)  # cap at 160k samples to limit transfer time
             cur_nsamp = max(chunk_size, (target_nsamp // chunk_size) * chunk_size)  # round down to whole chunks
             fit_cache = self.rData._fit_cache if self.fsigold == self.fsig else {}
+            self.myprint("  [dbg] goagain: constructing Meas (precmd/configure_range)...")
+            _dbg('goagain: constructing Meas (precmd/configure_range)...')
             self.mydvm = Meas(self.mutex, self.Npts, self.rawdatadir, self.saverawdata, cur_fsamp, cur_nsamp, chunk_periods=chunk_periods, max_nhars=self.config.max_nhars, switch_normal=self.switch_normal, fit_cache=fit_cache, alpha=self.alpha, sg1=self._sg1, dvm=self._dvm, rm=self._rm)
+            self.myprint("  [dbg] goagain: Meas constructed")
+            _dbg('goagain: Meas constructed')
             self.mydvm.moveToThread(self.thread)
             if self.fsigold == self.fsig:
                 while np.abs(self.V1) > 9:
@@ -580,14 +605,6 @@ class MainWindow(QMainWindow):
                     self.V1 *= 0.9
                 self.dV = np.abs(self.V1) * self.dvfrac
                 self.mydvm.storeV(self.V1, self.V2, self.dV, self.fsig)
-            if self.force3vrange:
-                dvm_range = self.mydvm.configure_range(10.0)  # forces 3V branch
-            else:
-                wC2R = 2 * np.pi * self.fsig * self.C2 * 50.0
-                V2_daq_est = abs(self.V2) / np.sqrt(1 + wC2R**2)
-                dvm_range = self.mydvm.configure_range(V2_daq_est)
-            self._dvm_range = dvm_range
-            self.myprint(f'  DVM range: {dvm_range} V')
             self.laUpdate()
             self.mydvm.logMessage.connect(self.myprint)
             self.mydvm.dataReady.connect(self.onNewData)
@@ -598,6 +615,8 @@ class MainWindow(QMainWindow):
             self.stopDVM.connect(self.mydvm.stop, Qt.DirectConnection)
             self.thread.started.connect(self.mydvm.start)
             self.thread.finished.connect(self.thread.deleteLater)
+            self.myprint("  [dbg] goagain: starting worker thread")
+            _dbg('goagain: starting worker thread')
             self.thread.start()
             self.fsigold = self.fsig
         else:
@@ -641,10 +660,27 @@ class MainWindow(QMainWindow):
         self.mytext.append(t1)
         while len(self.mytext) > self.mytextmaxlen:
             self.mytext.pop(0)
+        self._last_log_time = time.time()
+        self._watchdog_fired = False
+
+    def _checkWatchdog(self, threshold=30.0):
+        """Log a warning if measuring is in progress but no log line has
+        appeared for `threshold` seconds — indicates a stuck VISA call."""
+        if not self.measuring or self.quit or self._watchdog_fired:
+            return
+        stalled = time.time() - self._last_log_time
+        if stalled > threshold:
+            self._watchdog_fired = True
+            thread_state = 'running' if getattr(self, 'thread', None) is not None and self.thread.isRunning() else 'not running'
+            mydvm = getattr(self, 'mydvm', None)
+            mydvm_state = f"isidle={mydvm.isidle}" if mydvm is not None else "None"
+            self.myprint(f"WATCHDOG: no progress for {stalled:.1f}s "
+                         f"(thread={thread_state}, mydvm={mydvm_state}) — possible instrument hang")
 
     def replot(self):
         currentIndex = self.tabWidget.master.currentIndex()
         tat = self.tabWidget.master.tabText(currentIndex)
+        _dbg(f'replot: tab={tat}')
         if getattr(self, '_prev_tab', None) == 'config' and tat != 'config':
             self.config_editor.save()
         self._prev_tab = tat
@@ -668,6 +704,7 @@ class MainWindow(QMainWindow):
             self.showLastStatus()
         elif tat == 'config':
             self.config_editor.reload()
+        _dbg(f'replot: tab={tat} done')
 
     def ensureDir(self):
         yymm = datetime.datetime.now().strftime('%y%m')
@@ -794,7 +831,7 @@ class MainWindow(QMainWindow):
             means_by_sw = {0: {}, 1: {}}   # sw -> {freq -> mean_value}
             for sw, (mk, mfc) in SW_MARKERS.items():
                 color = SW_COLORS[sw]
-                f_pts, v_pts, f_bar, v_bar, e_bar = [], [], [], [], []
+                f_pts, v_pts = [], []
                 mkw = {'ms': 4}
                 if mfc is not None:
                     mkw['mfc'] = mfc
@@ -803,17 +840,10 @@ class MainWindow(QMainWindow):
                     if len(vals) == 0:
                         continue
                     means_by_sw[sw][uf] = np.mean(vals)
-                    if len(vals) > 2:
-                        f_bar.append(uf)
-                        v_bar.append(np.mean(vals))
-                        e_bar.append(np.std(vals, ddof=1))
-                    else:
-                        f_pts.extend([uf] * len(vals))
-                        v_pts.extend(vals.tolist())
+                    f_pts.extend([uf] * len(vals))
+                    v_pts.extend(vals.tolist())
                 if f_pts:
                     ax.plot(f_pts, v_pts, color + mk, **mkw)
-                if f_bar:
-                    ax.errorbar(f_bar, v_bar, yerr=e_bar, fmt=color + mk, capsize=3, **mkw)
             # Green average where both switch states have data
             f_avg, v_avg = [], []
             for uf in freqs:
@@ -844,7 +874,6 @@ class MainWindow(QMainWindow):
         for sw, (mk, mfc) in SW_MARKERS.items():
             color = SW_COLORS[sw]
             f_pts, mag_pts, ang_pts = [], [], []
-            f_bar, mag_bar, mag_std, ang_bar, ang_std = [], [], [], [], []
             mkw = {'ms': 4}
             if mfc is not None:
                 mkw['mfc'] = mfc
@@ -858,22 +887,12 @@ class MainWindow(QMainWindow):
                 mags = np.abs(diffs)
                 angs = np.angle(diffs, deg=True)
                 bot_means[sw][uf] = (np.mean(mags), np.mean(angs))
-                if len(diffs) > 2:
-                    f_bar.append(uf)
-                    mag_bar.append(np.mean(mags))
-                    mag_std.append(np.std(mags, ddof=1))
-                    ang_bar.append(np.mean(angs))
-                    ang_std.append(np.std(angs, ddof=1))
-                else:
-                    f_pts.extend([uf] * len(diffs))
-                    mag_pts.extend(mags.tolist())
-                    ang_pts.extend(angs.tolist())
+                f_pts.extend([uf] * len(diffs))
+                mag_pts.extend(mags.tolist())
+                ang_pts.extend(angs.tolist())
             if f_pts:
                 ax_mag.plot(f_pts, mag_pts, color + mk, **mkw)
                 ax_ang.plot(f_pts, ang_pts, color + mk, **mkw)
-            if f_bar:
-                ax_mag.errorbar(f_bar, mag_bar, yerr=mag_std, fmt=color + mk, capsize=3, **mkw)
-                ax_ang.errorbar(f_bar, ang_bar, yerr=ang_std, fmt=color + mk, capsize=3, **mkw)
         # Green average for bottom row
         f_avg, mag_avg, ang_avg = [], [], []
         for uf in freqs:

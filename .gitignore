@@ -6,3 +6,4 @@ src/__pycache__/
 .ipynb_checkpoints/
 .claude/
 .vscode/
+meas_debug.log

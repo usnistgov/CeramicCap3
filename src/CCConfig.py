@@ -28,7 +28,6 @@ class CCC():
         self.max_step_frac = float(self.meas.get('MAXSTEPFRAC', '0.50'))
         self.decay = float(self.meas.get('DECAY', '0.85'))
         self.alpha = float(self.meas.get('ALPHA', '1.000'))
-        self.force3vrange = self.cp['MEAS'].getboolean('force3vrange', fallback=False)
         self.convergence_count = int(self.meas.get('CONVERGENCECOUNT', '2'))
         self.nellipse = int(self.meas.get('NELLIPSE', '8'))
         self.sat_threshold = float(self.meas.get('SATTHRESHOLD', '10.0'))

@@ -16,6 +16,20 @@ import os
 SG1_ADDR = 'USB0::0x0957::0x2C07::MY57801011::0::INSTR'
 DVM_ADDR = 'USB0::0x2A8D::0x8601::MY59000912::0::INSTR'
 
+_DBG_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'meas_debug.log')
+_DBG_ENABLED = True
+
+
+def _dbg(msg):
+    """Append a timestamped diagnostic line to meas_debug.log (best-effort, never raises)."""
+    if not _DBG_ENABLED:
+        return
+    try:
+        with open(_DBG_LOG, 'a') as f:
+            f.write(f'{datetime.datetime.now().strftime("%H:%M:%S.%f")} {msg}\n')
+    except Exception:
+        pass
+
 
 def reset_instruments():
     """Reset signal generator and scanner at startup, then enable both SG outputs."""
@@ -104,43 +118,55 @@ class Meas(QObject):
         self.precmd()
 
 
+    def _dvmwrite(self, cmd):
+        """dvm.write wrapped with before/after diagnostic logging (see _DBG_ENABLED)."""
+        _dbg(f'dvm.write: {cmd} ...')
+        self.dvm.write(cmd)
+        _dbg(f'dvm.write: {cmd} done')
+
+    def _sg1write(self, cmd):
+        """sg1.write wrapped with before/after diagnostic logging (see _DBG_ENABLED)."""
+        _dbg(f'sg1.write: {cmd} ...')
+        self.sg1.write(cmd)
+        _dbg(f'sg1.write: {cmd} done')
+
     def switch(self,switch_normal=True):
         self.switch_normal =switch_normal
         s1='(@311,333)' #row1=col1, row2=col3, row3=col5, row4=col7
         s2='(@313,331)' #row1=col3, row2=col1, row3=col7, row4=col5
         if self.switch_normal:
-            self.dvm.write('ROUT:OPEN '+s1)  # row1 open col8 row4 open col 1
-            self.dvm.write('ROUT:CLOS '+s2)  # row1 clse col1 row4 close col 8
+            self._dvmwrite('ROUT:OPEN '+s1)  # row1 open col8 row4 open col 1
+            self._dvmwrite('ROUT:CLOS '+s2)  # row1 clse col1 row4 close col 8
 #            self.dvm.write('ROUT:OPEN (@218,241)')  # row1 open col8 row4 open col 1
  #           self.dvm.write('ROUT:CLOS (@211,248)')  # row1 clse col1 row4 close col 8
         else:
-            self.dvm.write('ROUT:OPEN '+s2)  # row1 open col1 row4 open col 8
-            self.dvm.write('ROUT:CLOS '+s1)  # row1 clse col8 row4 close col 1 
+            self._dvmwrite('ROUT:OPEN '+s2)  # row1 open col1 row4 open col 8
+            self._dvmwrite('ROUT:CLOS '+s1)  # row1 clse col8 row4 close col 1
 #            self.dvm.write('ROUT:OPEN (@211,248)')  # row1 open col1 row4 open col 8
-#            self.dvm.write('ROUT:CLOS (@218,241)')  # row1 clse col8 row4 close col 1 
+#            self.dvm.write('ROUT:CLOS (@218,241)')  # row1 clse col8 row4 close col 1
 
-    def configure_range(self, V2_daq):
+    def configure_range(self):
         """Set all four digitizer channels to the same range based on V2 amplitude at DAQ.
         Returns the range in volts (0.3 or 3).
         """
-        self.dvm.write('FORM3 REAL')
-        self.dvm.write('ACQ3:VOLT 0.3,DIFF,DC,TIME,(@101,102,103,104)')   # V3, V4: 300 mV range s
-        self.dvm.write('ACQ3:VOLT 18,SEND,DC,TIME,(@201,202,203,204)')  # V1, V2: large signal
-        self.dvm.write('SAMP3:RATE MAX ,(@101,102,103,104,201,202,203,204)')
-        self.dvm.write('SAMP3:COUN {0},(@101,102,103,104,201,202,203,204)'.format(80000))
-        self.dvm.write('TRIG3:SOUR BUS,(@101,102,103,104,201,202,203,204)')
-        return 3
+        self._dvmwrite('FORM3 REAL')
+        self._dvmwrite('ACQ3:VOLT 0.3,SEND,DC,TIME,(@101,102,103,104)')   # V3, V4: 300 mV range s
+        self._dvmwrite('ACQ3:VOLT 18,SEND,DC,TIME,(@201,202,203,204)')  # V1, V2: large signal
+        self._dvmwrite('SAMP3:RATE MAX ,(@101,102,103,104,201,202,203,204)')
+        self._dvmwrite('SAMP3:COUN {0},(@101,102,103,104,201,202,203,204)'.format(80000))
+        self._dvmwrite('TRIG3:SOUR BUS,(@101,102,103,104,201,202,203,204)')
+
 
     def precmd(self):
-        self.sg1.write('UNIT:ANGL DEG')
-        self.sg1.write('VOLT:UNIT VPP')
-        self.sg1.write('VOLT:OFFS 0')
-        self.sg1.write('SOUR1:FUNC SIN')
-        self.sg1.write('SOUR2:FUNC SIN')
+        self._sg1write('UNIT:ANGL DEG')
+        self._sg1write('VOLT:UNIT VPP')
+        self._sg1write('VOLT:OFFS 0')
+        self._sg1write('SOUR1:FUNC SIN')
+        self._sg1write('SOUR2:FUNC SIN')
         self.dvm.timeout = 25000
 
-        self.configure_range(3)
-        
+        self.configure_range()
+
         #self.dvm.write('ACQ3:VOLT 3,DIFF,AC,TIME,(@101:102)')   # V1, V2: large signals
         #self.dvm.write('ACQ3:VOLT 3,DIFF,AC,TIME,(@103:104)')  # V3, V4: 300 mV range
         #self.dvm.write('SAMP3:RATE {0:8.2f},(@101:104)'.format(self.fsamp))
@@ -148,7 +174,7 @@ class Meas(QObject):
         #self.dvm.write('TRIG3:SOUR BUS,(@101:104)')
 
     def write1dbg(self, ostr, debug=False):
-        self.sg1.write(ostr)
+        self._sg1write(ostr)
         if debug:
             print(ostr)
         time.sleep(0.001)
@@ -211,8 +237,8 @@ class Meas(QObject):
             self.logMessage.emit(f'Error: {ret}')
 
     def sendtrig(self):
-        self.dvm.write('INIT3 (@102,104,201,204)') #
-        self.dvm.write('*TRG')
+        self._dvmwrite('INIT3 (@102,104,201,204)') #
+        self._dvmwrite('*TRG')
 
        
     @pyqtSlot()
@@ -220,39 +246,49 @@ class Meas(QObject):
         self._stop = False
         self._stop_event.clear()
         self.isidle = False
+        _dbg('start: entered')
         try:
             self.switch(self.switch_normal)
+            _dbg('start: switch() returned, waiting 1.0s')
             self._stop_event.wait(1.0)      # relay settle time
             if self._stop:
                 return
+            _dbg('start: creating NPoints')
             self.rawN = CustomData.NPoints(self.fsig, self.fsamp, Nhars=self.Nhars,
                                            N=self.Npts, chunk_periods=self.chunk_periods,
                                            fit_cache=self.initial_fit_cache,
                                            alpha=self.alpha)
+            _dbg('start: entering acquisition loop')
             for self.co in range(self.Npts):
                 if self._stop:
                     break
+                _dbg(f'start: co={self.co} prepForMeas')
                 self.prepForMeas()
                 if self._stop:          # stop pressed during SG setup — skip this point
                     break
                 self.sendtrig()
                 acq_time = self.nsamp / self.fsamp
+                _dbg(f'start: co={self.co} waiting {acq_time + 0.5:.2f}s for acquisition')
                 self._stop_event.wait(acq_time + 0.5)  # interruptible; +0.5 s margin for trigger latency
                 try:
+                    _dbg(f'start: co={self.co} getvals')
                     self.getvals()
                 except Exception as e:
                     self.logMessage.emit(f"Point {self.co} failed ({type(e).__name__}: {e}) — discarding set")
                 if self._stop:
                     break
             if not self._stop and self.rawN.is_complete:
+                _dbg('start: calc + dataReady')
                 self.rawN.calc()
                 self.dataReady.emit(self.rawN)
             elif not self._stop:
                 self.logMessage.emit(
                     f'set incomplete: {self.rawN._n_filled}/{self.rawN.N} pts acquired — skipping')
         except Exception as e:
+            _dbg(f'start: exception {type(e).__name__}: {e}')
             self.logMessage.emit(f'Meas fatal error: {type(e).__name__}: {e}')
         finally:
+            _dbg('start: finished.emit')
             self.isidle = True
             self.finished.emit()
         if self._owns_instruments:
@@ -273,9 +309,11 @@ class Meas(QObject):
 
     def _fetch(self, chan):
         """Fetch one digitizer channel; logs if the transfer takes unexpectedly long."""
+        _dbg(f'_fetch: FETCH3? (@{chan}) start')
         t0 = time.time()
         data = self.dvm.query_binary_values(f'FETCH3? (@{chan})', datatype='f', is_big_endian=True)
         dt = time.time() - t0
+        _dbg(f'_fetch: FETCH3? (@{chan}) done ({dt:.2f}s, {len(data)} pts)')
         if dt > 2.0:
             self.logMessage.emit(f'  FETCH @{chan} slow: {dt:.2f}s')
         return data
