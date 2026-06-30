@@ -84,7 +84,7 @@ class Meas(QObject):
     dataSetReady = pyqtSignal(CustomData.ThreeChannels)
     logMessage = pyqtSignal(str)
 
-    def __init__(self, mutex, NDpts, rawdatadir=r'c:\RAWDATA', saverawdata=False, fsamp=800000, nsamp=80000, chunk_periods=0, max_nhars=10, switch_normal=True, fit_cache=None, alpha=1.0, sg1=None, dvm=None, rm=None):
+    def __init__(self, mutex, NDpts, rawdatadir=r'c:\RAWDATA', saverawdata=False, fsamp=800000, nsamp=80000, chunk_periods=0, max_nhars=10, switch_normal=True, fit_cache=None, alpha=1.0, sg1=None, dvm=None, rm=None, initial_relay_position=None):
         self.bdraw = rawdatadir
         self.saverawdata = saverawdata
         self.chunk_periods = chunk_periods
@@ -97,6 +97,7 @@ class Meas(QObject):
         self.isidle = True
         self._stop = False
         self._stop_event = threading.Event()
+        self._relay_position = initial_relay_position  # None = unknown, True/False = known state
         self.runt = time.time()
         self.fsig = 1000
         self.fsamp = fsamp
@@ -130,10 +131,12 @@ class Meas(QObject):
         self.sg1.write(cmd)
         _dbg(f'sg1.write: {cmd} done')
 
-    def switch(self,switch_normal=True):
-        self.switch_normal =switch_normal
-        s1='(@311,333)' #row1=col1, row2=col3, row3=col5, row4=col7
-        s2='(@313,331)' #row1=col3, row2=col1, row3=col7, row4=col5
+    def switch(self, switch_normal=True):
+        self.switch_normal = switch_normal
+        if switch_normal == self._relay_position:
+            return False  # relay already in the right position — skip click and settle wait
+        s1='(@316,338)' #row1=col6, row3=col8
+        s2='(@336,318)' #row2=col6, row1=col8
         if self.switch_normal:
             self._dvmwrite('ROUT:OPEN '+s1)  # row1 open col8 row4 open col 1
             self._dvmwrite('ROUT:CLOS '+s2)  # row1 clse col1 row4 close col 8
@@ -144,6 +147,8 @@ class Meas(QObject):
             self._dvmwrite('ROUT:CLOS '+s1)  # row1 clse col8 row4 close col 1
 #            self.dvm.write('ROUT:OPEN (@211,248)')  # row1 open col1 row4 open col 8
 #            self.dvm.write('ROUT:CLOS (@218,241)')  # row1 clse col8 row4 close col 1
+        self._relay_position = switch_normal
+        return True  # physical switch happened
 
     def configure_range(self):
         """Set all four digitizer channels to the same range based on V2 amplitude at DAQ.
@@ -248,9 +253,11 @@ class Meas(QObject):
         self.isidle = False
         _dbg('start: entered')
         try:
-            self.switch(self.switch_normal)
-            _dbg('start: switch() returned, waiting 1.0s')
-            self._stop_event.wait(1.0)      # relay settle time
+            switched = self.switch(self.switch_normal)
+            _dbg(f'start: switch() returned switched={switched}')
+            if switched:
+                _dbg('start: waiting 1.0s for relay settle')
+                self._stop_event.wait(1.0)      # relay settle time
             if self._stop:
                 return
             _dbg('start: creating NPoints')

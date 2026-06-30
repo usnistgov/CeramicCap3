@@ -328,7 +328,6 @@ class MainWindow(QMainWindow):
         self.rData.Res['switch_pos'] = 0 if self.switch_normal else 1
         self.rData.Res['dvm_range'] = getattr(self, '_dvm_range', 3)
 
-        self.V1 = self.rData.Res['V1_balance']
         m   = self.rData.Res['eta3fit_slope']
         v4m = self.rData.Res['eta3_mean']
         self.meta_V1rb.append(self.rData.Res['V1rb_center'])
@@ -338,17 +337,25 @@ class MainWindow(QMainWindow):
         V1rb_best = self.calc_V1rb_best(max_step_frac=self.max_step_frac)
         _dbg('onNewData: calc_V1rb_best done')
         _v1bo_clamped = True   # conservative default: don't update C1_eff unless converged
-        if V1rb_best is not None:
-            if np.isfinite(V1rb_best.real) and np.isfinite(V1rb_best.imag):
-                V1_center_approx = complex(np.mean(self.meta_V1rb))
-                step_mag = abs(V1rb_best - V1_center_approx)
-                max_step_approx = self.max_step_frac * abs(V1_center_approx) + 0.05
-                _v1bo_clamped = step_mag >= 0.9 * max_step_approx
-                clamp_flag = ' [clamped]' if _v1bo_clamped else ''
-                V1bo_str = f'  V1bo={V1rb_best:.5f}{clamp_flag}'
-                self.V1 = V1rb_best
+        if self._small_step_count == 0:
+            # Only steer V1 when not yet converging — near balance (count > 0) the 1/m
+            # noise amplification makes every per-ellipse estimate unreliable; freezing V1
+            # lets the convergence counter accumulate without oscillation-driven resets.
+            if V1rb_best is not None:
+                if np.isfinite(V1rb_best.real) and np.isfinite(V1rb_best.imag):
+                    V1_center_approx = complex(np.mean(self.meta_V1rb))
+                    step_mag = abs(V1rb_best - V1_center_approx)
+                    max_step_approx = self.max_step_frac * abs(V1_center_approx) + 0.05
+                    _v1bo_clamped = step_mag >= 0.9 * max_step_approx
+                    clamp_flag = ' [clamped]' if _v1bo_clamped else ''
+                    V1bo_str = f'  V1bo={V1rb_best:.5f}{clamp_flag}'
+                    self.V1 = V1rb_best
+                else:
+                    V1bo_str = f'  V1bo=non-finite({V1rb_best})'
+                    self.V1 = self.rData.Res['V1_balance']
             else:
-                V1bo_str = f'  V1bo=non-finite({V1rb_best})'
+                V1bo_str = ''
+                self.V1 = self.rData.Res['V1_balance']
         else:
             V1bo_str = ''
 
@@ -403,9 +410,9 @@ class MainWindow(QMainWindow):
             self.sblabel.setText(f"warmup{dV1b_status} [{sw_str}] at {self.fsig/1000:5.2f} kHz")
         else:
             self.sblabel.setText("{0}/{1} [{2}] at {3:5.2f} kHz".format(
-                self.allData.countf_sw(self.fsig, cur_sw), self.nrMeas, sw_str, self.fsig/1000))
+                self.allData.countf_sw(self.fsig, cur_sw), self.nrMeas_for(self.fsig), sw_str, self.fsig/1000))
         if self.fsig == self.fsigold:
-            if self.allData.countf_sw(self.fsig, cur_sw) == self.nrMeas:
+            if self.allData.countf_sw(self.fsig, cur_sw) == self.nrMeas_for(self.fsig):
                 if self.switch_normal:      # sw0 complete — switch to sw1
                     self.switch_normal = False
                     self.warmup_count = 0
@@ -420,10 +427,11 @@ class MainWindow(QMainWindow):
                     _dbg('onNewData: saveData done')
                     self.switch_normal = True
                     self.freqs_done += 1
+                    self.measurements_done += 2 * self.nrMeas_for(self.fsig)
                     self.freqprogresslabel.setText(f'{self.freqs_done}/{self.total_freqs} freq')
                     self.sweepProgressBar.setValue(self.freqs_done)
                     elapsed = time.time() - self.run_start_time
-                    secs_remaining = (self.total_freqs - self.freqs_done) * elapsed / self.freqs_done
+                    secs_remaining = (self.total_measurements - self.measurements_done) * elapsed / self.measurements_done
                     eta = datetime.datetime.now() + datetime.timedelta(seconds=secs_remaining)
                     self.etalabel.setText(f"ETA {eta.strftime('%H:%M')}")
                     if self.fsig == self.flist[-1]:
@@ -537,6 +545,8 @@ class MainWindow(QMainWindow):
         except ValueError:
             start_idx = 0
         self.total_freqs = len(self.flist) - start_idx
+        self.total_measurements = sum(2 * self.nrMeas_for(f) for f in self.flist[start_idx:])
+        self.measurements_done = 0
         self.freqlabel.setText(f'{self.fsig/1000:.3g} kHz')
         self.freqprogresslabel.setText(f'0/{self.total_freqs} freq')
         self.sweepProgressBar.setRange(0, self.total_freqs)
@@ -566,14 +576,14 @@ class MainWindow(QMainWindow):
             fit_cache = self.rData._fit_cache if self.fsigold == self.fsig else {}
             self.myprint("  [dbg] goagain: constructing Meas (precmd/configure_range)...")
             _dbg('goagain: constructing Meas (precmd/configure_range)...')
-            self.mydvm = Meas(self.mutex, self.Npts, self.rawdatadir, self.saverawdata, cur_fsamp, cur_nsamp, chunk_periods=chunk_periods, max_nhars=self.config.max_nhars, switch_normal=self.switch_normal, fit_cache=fit_cache, alpha=self.alpha, sg1=self._sg1, dvm=self._dvm, rm=self._rm)
+            prev_relay = getattr(getattr(self, 'mydvm', None), '_relay_position', None)
+            self.mydvm = Meas(self.mutex, self.Npts, self.rawdatadir, self.saverawdata, cur_fsamp, cur_nsamp, chunk_periods=chunk_periods, max_nhars=self.config.max_nhars, switch_normal=self.switch_normal, fit_cache=fit_cache, alpha=self.alpha, sg1=self._sg1, dvm=self._dvm, rm=self._rm, initial_relay_position=prev_relay)
             self.myprint("  [dbg] goagain: Meas constructed")
             _dbg('goagain: Meas constructed')
             self.mydvm.moveToThread(self.thread)
             if self.fsigold == self.fsig:
                 while np.abs(self.V1) > 9:
                     self.V1 = self.V1*0.9
-                    self.V2 = self.V2*0.9
                 self.mydvm.storeV(self.V1, self.V2, self.dV, self.fsig)
             else:
                 self.myprint(f"  {self.fsig/1000:.4g} kHz  fsamp={cur_fsamp/1000:.4g} kHz  ".center(64, '-'))
@@ -655,8 +665,11 @@ class MainWindow(QMainWindow):
         if self.yyyymmdir != '':
             logdir = os.path.join(self.yyyymmdir, n.strftime('%Y%m'))
             pathlib.Path(logdir).mkdir(parents=True, exist_ok=True)
-            with open(os.path.join(logdir, fn), "a") as file:
-                file.write(t2)
+            try:
+                with open(os.path.join(logdir, fn), "a") as file:
+                    file.write(t2)
+            except PermissionError:
+                pass  # file temporarily locked (e.g. open in editor); message still shown in GUI
         self.mytext.append(t1)
         while len(self.mytext) > self.mytextmaxlen:
             self.mytext.pop(0)
@@ -969,6 +982,10 @@ class MainWindow(QMainWindow):
             ax.legend(handles=legend_handles, fontsize=7, loc='best')
             self.etaplots[0, j].canvas.draw()
 
+    def nrMeas_for(self, f):
+        """Return the target number of accepted measurements for frequency f."""
+        return self.nrMeas * (10 if f >= 10000 else 1)
+
     def calc_V1rb_best(self, decay=None, max_step_frac=None):
         if decay is None:
             decay = self.decay
@@ -989,6 +1006,12 @@ class MainWindow(QMainWindow):
         xi_mean = np.dot(weights, xi) / weights.sum()
         V1_center = xr_mean + 1j * xi_mean
         dxr, dxi = xr - xr_mean, xi - xi_mean
+        # Guard: if V1rb barely moved (V1 was frozen), the regression is driven only by
+        # SG output jitter (~10–100 µV) and gives an unreliable V1bo. Return None so
+        # the caller keeps V1 where it is rather than making a spurious large jump.
+        V1rb_spread = np.sqrt(np.dot(weights, dxr**2 + dxi**2) / weights.sum())
+        if V1rb_spread < 2e-4:   # < 0.2 mV weighted RMS spread → skip
+            return None
         A = np.block([
             [np.column_stack([dxr, -dxi, np.ones(N), np.zeros(N)])],
             [np.column_stack([dxi,  dxr, np.zeros(N), np.ones(N)])]
@@ -1035,7 +1058,7 @@ class MainWindow(QMainWindow):
         axs[1][1].set_xlabel('Im(V1rb)')
         axs[1][1].set_ylabel('Im(η₃)')
         import matplotlib
-        n_shades = self.nrMeas + 5
+        n_shades = self.nrMeas_for(self.fsig) + 5
         cmap = matplotlib.colormaps['Blues']
         pt_colors = [cmap(0.25 + 0.75 * k / (n_shades - 1)) for k in range(n_shades)]
         for k, (xrk, xik, erk, eik) in enumerate(zip(xr, xi, er, ei)):
