@@ -26,6 +26,7 @@ from PyQt5.QtGui import QKeySequence
 
 from PyQt5.QtWidgets import (
     QApplication,
+    QCheckBox,
     QInputDialog,
     QLabel,
     QMainWindow,
@@ -71,7 +72,7 @@ class MainWindow(QMainWindow):
         self.mytext = []
         self.mytextmaxlen = 1000
         self.config = CCConfig.CCC()
-        self.thread = QThread()
+        self.thread = QThread(parent=self)
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
         self.V1 = 1.811+2.578j   # small modulated center (SOUR1)
@@ -147,6 +148,10 @@ class MainWindow(QMainWindow):
         button_row.addWidget(self.buStart)
         button_row.addWidget(self.buStop)
         button_row.addWidget(self.buQuit)
+        self.chkRepeat = QCheckBox("Repeat")
+        self.chkRepeat.setChecked(self.config.repeat)
+        self.chkRepeat.stateChanged.connect(self._on_repeat_changed)
+        button_row.addWidget(self.chkRepeat)
         button_row.addStretch()
 
         self.circuit_setup = CircuitSetup.CircuitSetupWidget(self.config.cfgpath)
@@ -217,6 +222,10 @@ class MainWindow(QMainWindow):
         self.buStart.setEnabled(True)
         self.statusBar.showMessage('Ready — press Start to begin  [Space] start/stop  [Q] quit', 0)
         self.myprint('Instruments reset and ready')
+
+    def _on_repeat_changed(self, _):
+        self.config.cp['MEAS']['repeat'] = 'yes' if self.chkRepeat.isChecked() else 'no'
+        self.config.save()
 
     def _toggle_meas(self):
         if self.measuring:
@@ -432,10 +441,27 @@ class MainWindow(QMainWindow):
                     self.sweepProgressBar.setValue(self.freqs_done)
                     elapsed = time.time() - self.run_start_time
                     secs_remaining = (self.total_measurements - self.measurements_done) * elapsed / self.measurements_done
-                    eta = datetime.datetime.now() + datetime.timedelta(seconds=secs_remaining)
-                    self.etalabel.setText(f"ETA {eta.strftime('%H:%M')}")
+                    if self.chkRepeat.isChecked():
+                        self.etalabel.setText("endless")
+                    else:
+                        eta = datetime.datetime.now() + datetime.timedelta(seconds=secs_remaining)
+                        self.etalabel.setText(f"ETA {eta.strftime('%H:%M')}")
                     if self.fsig == self.flist[-1]:
-                        self.measuring = False
+                        if self.chkRepeat.isChecked():
+                            _dbg('onNewData: repeat — restarting sweep')
+                            self.allData = CustomData.AllData()
+                            self.freqs_done = 0
+                            self.measurements_done = 0
+                            self.sweepProgressBar.setValue(0)
+                            self.freqprogresslabel.setText(f'0/{self.total_freqs} freq')
+                            self.run_start_time = time.time()
+                            self.warmup_count = 0
+                            self._freq_converged = False
+                            self._prev_V1b = None
+                            self._small_step_count = 0
+                            self.setf(self.flist[0])
+                        else:
+                            self.measuring = False
                     else:
                         _dbg('onNewData: fp()')
                         self.fp()
@@ -524,9 +550,12 @@ class MainWindow(QMainWindow):
         self.allData = CustomData.AllData()
         self.runDataDir = self.ensureDir()
         self.run_start_time = time.time()
+        self._run_t0 = self.run_start_time
         _dt = datetime.datetime.fromtimestamp(self.run_start_time)
         _valname = self.config.recapdir[self.C1] + '-' + self.config.recapdir[self.C2]
         _tag = _dt.strftime('%Y%m%d_%H%M')
+        self._run_tag = _tag
+        self._run_valname = _valname
         self.myprint(f'  dir: {self.runDataDir}')
         self.myprint(f'  file: VOLT7_{_valname}_{_tag}.dat')
         self.meta_V1rb = []
@@ -560,6 +589,17 @@ class MainWindow(QMainWindow):
 
     def goagain(self):
         _dbg('goagain: entered')
+        try:
+            self._goagain_inner()
+        except Exception as e:
+            import traceback as _tb
+            _dbg(f'goagain EXCEPTION: {type(e).__name__}: {e}\n{_tb.format_exc()}')
+            try:
+                self.myprint(f'goagain fatal error: {type(e).__name__}: {e}')
+            except Exception:
+                pass
+
+    def _goagain_inner(self):
         if self.quit:
             if self._rm is not None:
                 close_instruments(self._rm, self._sg1, self._dvm)
@@ -567,7 +607,7 @@ class MainWindow(QMainWindow):
             self.loopfinished = True
             self.close()
         elif self.measuring:
-            self.thread = QThread()
+            self.thread = QThread(parent=self)
             cur_fsamp = self.fsamp if self.forcefmax else pick_fsamp(self.fsig, self.fsamp)
             chunk_periods = 10
             chunk_size = max(1, int(round(chunk_periods * cur_fsamp / self.fsig)))
@@ -737,9 +777,8 @@ class MainWindow(QMainWindow):
     def _saveData_inner(self, f):
         self.myprint(f'  saveData called f={f/1000:.4g} kHz')
         bd0 = self.runDataDir
-        dt = datetime.datetime.fromtimestamp(self.run_start_time)
-        valname = self.config.recapdir[self.C1] + '-' + self.config.recapdir[self.C2]
-        tag = dt.strftime('%Y%m%d_%H%M')
+        tag = self._run_tag
+        valname = self._run_valname
 
         if not self._run_logged:
             log_line = '\t'.join([tag, self.config.recapdir[self.C1],
@@ -755,7 +794,7 @@ class MainWindow(QMainWindow):
             shutil.copy2(self.config.cfgpath, os.path.join(bd0, fn_conf))
 
         # VOLT7_: raw phasors, one row per measurement point (4 channels)
-        df_volt = self.allData.getRawPhasors(f, self.run_start_time)
+        df_volt = self.allData.getRawPhasors(f, self._run_t0)
         volt_path = os.path.join(bd0, f'VOLT7_{valname}_{tag}.dat')
         if not os.path.exists(volt_path):
             with open(volt_path, 'w') as fh:

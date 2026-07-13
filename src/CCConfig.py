@@ -33,6 +33,7 @@ class CCC():
         self.sat_threshold = float(self.meas.get('SATTHRESHOLD', '10.0'))
         self.max_nhars = int(self.meas.get('MAXNHARS', '10'))
         self.version = self.meas.get('VERSION', 'unknown')
+        self.repeat = self.cp['MEAS'].getboolean('repeat', fallback=False)
 
         k1='CONFIG'
         for k2 in list(self.cp[k1].keys()):
