@@ -84,12 +84,13 @@ class Meas(QObject):
     dataSetReady = pyqtSignal(CustomData.ThreeChannels)
     logMessage = pyqtSignal(str)
 
-    def __init__(self, mutex, NDpts, rawdatadir=r'c:\RAWDATA', saverawdata=False, fsamp=800000, nsamp=80000, chunk_periods=0, max_nhars=10, switch_normal=True, fit_cache=None, alpha=1.0, sg1=None, dvm=None, rm=None, initial_relay_position=None):
+    def __init__(self, mutex, NDpts, rawdatadir=r'c:\RAWDATA', saverawdata=False, fsamp=800000, nsamp=80000, chunk_periods=0, max_nhars=10, switch_normal=True, fit_cache=None, alpha=1.0, sg1=None, dvm=None, rm=None, initial_relay_position=None, sat_threshold=10.0):
         self.bdraw = rawdatadir
         self.saverawdata = saverawdata
         self.chunk_periods = chunk_periods
         self.Nhars = max_nhars
         self.alpha = alpha
+        self.sat_threshold = sat_threshold
         super().__init__()
         self.NDpts = NDpts
         self.Npts = NDpts
@@ -131,9 +132,9 @@ class Meas(QObject):
         self.sg1.write(cmd)
         _dbg(f'sg1.write: {cmd} done')
 
-    def switch(self, switch_normal=True):
+    def switch(self, switch_normal=True, force=False):
         self.switch_normal = switch_normal
-        if switch_normal == self._relay_position:
+        if not force and switch_normal == self._relay_position:
             return False  # relay already in the right position — skip click and settle wait
         s1='(@316,338)' #row1=col6, row3=col8
         s2='(@336,318)' #row2=col6, row1=col8
@@ -253,18 +254,31 @@ class Meas(QObject):
         self.isidle = False
         _dbg('start: entered')
         try:
-            switched = self.switch(self.switch_normal)
-            _dbg(f'start: switch() returned switched={switched}')
-            if switched:
-                _dbg('start: waiting 1.0s for relay settle')
-                self._stop_event.wait(1.0)      # relay settle time
+            # Exercise the matrix switch before every acquisition: flip to the
+            # opposite position, settle 1 s, then flip (back) to the position
+            # we actually want and settle 1 s again. The extra forced actuation
+            # wipes the contacts each time, which helps against a marginal/
+            # oxidized relay contact (remote mitigation while the hardware
+            # itself isn't reachable) — this runs regardless of whether the
+            # target position is the same as last time.
+            _dbg('start: exercising relay (forced flip to opposite position)')
+            target_position = self.switch_normal   # switch() overwrites self.switch_normal, so capture the real target first
+            self.switch(not target_position, force=True)
+            self._stop_event.wait(1.0)
+            # Always restore the relay to the real target before honoring a stop
+            # request — a Stop landing mid-exercise must never leave the matrix
+            # switch parked in the opposite (wrong) position.
+            self.switch(target_position, force=True)
+            _dbg('start: switch() forced to target position')
+            _dbg('start: waiting 1.0s for relay settle')
+            self._stop_event.wait(1.0)      # relay settle time
             if self._stop:
                 return
             _dbg('start: creating NPoints')
             self.rawN = CustomData.NPoints(self.fsig, self.fsamp, Nhars=self.Nhars,
                                            N=self.Npts, chunk_periods=self.chunk_periods,
                                            fit_cache=self.initial_fit_cache,
-                                           alpha=self.alpha)
+                                           alpha=self.alpha, sat_threshold=self.sat_threshold)
             _dbg('start: entering acquisition loop')
             for self.co in range(self.Npts):
                 if self._stop:

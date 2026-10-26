@@ -296,10 +296,11 @@ class ThreeChannels:
 
 
 class NPoints:
-    def __init__(self, fsig, fsamp, Nhars=1, ratio=10, N=8, chunk_periods=0, fit_cache=None, alpha=1.0):
+    def __init__(self, fsig, fsamp, Nhars=1, ratio=10, N=8, chunk_periods=0, fit_cache=None, alpha=1.0, sat_threshold=10.0):
         self.N             = N
         self.chunk_periods = chunk_periods
         self.alpha         = alpha
+        self.sat_threshold = sat_threshold
         self._fit_cache    = fit_cache if fit_cache is not None else {}
         self._n_filled     = 0
         self.Res = {}
@@ -425,7 +426,15 @@ class NPoints:
         self.setGoodFlag()
 
     def setGoodFlag(self):
-        self.goodData = not np.any(~np.isfinite(np.abs(self.combined3)))
+        """A point is good only if combined3 is finite AND the small-signal
+        channels V3/V4 are within a sane range. A finite-but-insane reading
+        (e.g. ~1e37-1e38) is the digitizer's out-of-range/overload sentinel
+        for the +/-0.3 V V3/V4 range, not real data -- np.isfinite alone does
+        not catch it, so it must be rejected separately via sat_threshold.
+        """
+        finite_ok = not np.any(~np.isfinite(np.abs(self.combined3)))
+        overload = np.any(np.abs(self.V3m) > self.sat_threshold) or np.any(np.abs(self.V4m) > self.sat_threshold)
+        self.goodData = finite_ok and not overload
 
     def max_raw_amplitude(self, channel_idx):
         """Return max |raw sample| across all measurement points for the given channel index."""

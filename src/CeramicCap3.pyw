@@ -1,6 +1,6 @@
 import os, sys, pathlib, threading
 import pandas as pd
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'analysis'))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 import traceback
 import ctypes
 import datetime
@@ -13,7 +13,7 @@ from Tabwidget import MyTabWidget
 import CustomData
 import CircuitSetup
 import ConfigEditor
-import analysismodule
+import analysis.analysismodule as analysismodule
 
 from PyQt5.QtCore import (
     QMutex,
@@ -263,6 +263,7 @@ class MainWindow(QMainWindow):
         self.decay = self.config.decay
         self.alpha = self.config.alpha
         self.convergence_count = self.config.convergence_count
+        self.sat_threshold = self.config.sat_threshold
         self.Npts = self.config.nellipse
         if hasattr(self, 'progressBar'):
             self.progressBar.setRange(0, self.Npts)
@@ -411,7 +412,7 @@ class MainWindow(QMainWindow):
                 self._small_step_count = 0
                 self.myprint(f'  V1_learned stale (|c|={abs(v4m):.3f})—reset to calcVsmall {self.V1:.5f}')
         else:
-            self.myprint('  goodData=False — non-finite combined3, point discarded')
+            self.myprint('  goodData=False — non-finite combined3 or V3/V4 overload, point discarded')
         cur_sw = 0 if self.switch_normal else 1
         sw_str = 'straight' if self.switch_normal else 'cross'
         if not _converged:
@@ -617,7 +618,7 @@ class MainWindow(QMainWindow):
             self.myprint("  [dbg] goagain: constructing Meas (precmd/configure_range)...")
             _dbg('goagain: constructing Meas (precmd/configure_range)...')
             prev_relay = getattr(getattr(self, 'mydvm', None), '_relay_position', None)
-            self.mydvm = Meas(self.mutex, self.Npts, self.rawdatadir, self.saverawdata, cur_fsamp, cur_nsamp, chunk_periods=chunk_periods, max_nhars=self.config.max_nhars, switch_normal=self.switch_normal, fit_cache=fit_cache, alpha=self.alpha, sg1=self._sg1, dvm=self._dvm, rm=self._rm, initial_relay_position=prev_relay)
+            self.mydvm = Meas(self.mutex, self.Npts, self.rawdatadir, self.saverawdata, cur_fsamp, cur_nsamp, chunk_periods=chunk_periods, max_nhars=self.config.max_nhars, switch_normal=self.switch_normal, fit_cache=fit_cache, alpha=self.alpha, sg1=self._sg1, dvm=self._dvm, rm=self._rm, initial_relay_position=prev_relay, sat_threshold=self.sat_threshold)
             self.myprint("  [dbg] goagain: Meas constructed")
             _dbg('goagain: Meas constructed')
             self.mydvm.moveToThread(self.thread)
