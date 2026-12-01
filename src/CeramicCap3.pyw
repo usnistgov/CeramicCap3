@@ -88,6 +88,8 @@ class MainWindow(QMainWindow):
         self._started_from_V1_learned = False
         self._prev_V1b = None
         self._small_step_count = 0
+        self._cycles_since_switch = 0   # total cycles attempted since this freq/polarity began (drift guard)
+        self._consecutive_rejects = 0   # consecutive goodData=False cycles (overload recovery)
         self.fsigold = -1
         self.rData = CustomData.NPoints(1000, 800000)
         self.rSet = CustomData.ThreeChannels(1000, 800000, 2, [], [], [], 0, 0, 0, ts=-1)
@@ -214,6 +216,27 @@ class MainWindow(QMainWindow):
         self.watchdog_timer.timeout.connect(self._checkWatchdog)
         self.watchdog_timer.start(10000)  # check every 10 s
 
+        # Long unattended runs trip the screensaver/lock otherwise. F15 is sent (not F13/F14,
+        # which some keyboard utilities bind to media/volume controls) because it has no
+        # assigned function on virtually any system, so it's a safe no-op keystroke whose only
+        # effect is resetting the OS idle timer.
+        self.antiScreensaverTimer = QTimer(self)
+        self.antiScreensaverTimer.timeout.connect(self._sendF15)
+        self.antiScreensaverTimer.start(120000)  # every 2 min
+
+    def _sendF15(self):
+        """Simulate an OS-level F15 keypress so the screensaver/lock never sees the system as idle.
+        Must go through the Win32 SendInput API (not a Qt-level key event) since only a real input
+        event resets Windows' idle timer.
+        """
+        VK_F15 = 0x7E
+        KEYEVENTF_KEYUP = 0x0002
+        try:
+            ctypes.windll.user32.keybd_event(VK_F15, 0, 0, 0)
+            ctypes.windll.user32.keybd_event(VK_F15, 0, KEYEVENTF_KEYUP, 0)
+        except Exception as e:
+            _dbg(f'_sendF15: failed ({type(e).__name__}: {e})')
+
     def _reset_bg(self):
         reset_instruments()
         self.resetDone.emit()
@@ -263,6 +286,7 @@ class MainWindow(QMainWindow):
         self.decay = self.config.decay
         self.alpha = self.config.alpha
         self.convergence_count = self.config.convergence_count
+        self.min_warmup_cycles = self.config.min_warmup_cycles
         self.sat_threshold = self.config.sat_threshold
         self.Npts = self.config.nellipse
         if hasattr(self, 'progressBar'):
@@ -381,12 +405,19 @@ class MainWindow(QMainWindow):
             dV1b = None
             dV1b_str = ''
         self._prev_V1b = V1b_now
+        # Counts every attempted cycle (good or bad) since this freq/polarity began. A slow
+        # monotonic drift can satisfy the step-to-step dV1b check on every single cycle while
+        # still moving substantially over the whole window, so convergence also requires a
+        # minimum number of cycles to have elapsed -- a backstop the step check can't provide.
+        self._cycles_since_switch += 1
 
-        _converged = self._small_step_count >= self.convergence_count
+        _converged = (self._small_step_count >= self.convergence_count
+                      and self._cycles_since_switch >= self.min_warmup_cycles)
         conv_flag = ' [converged]' if _converged else ''
         self.myprint(f"fit m={m:.3f}  V1b={V1b_now:.5f}{V1bo_str}{dV1b_str}{conv_flag}")
         if self.rData.goodData:
             self.warmup_count += 1
+            self._consecutive_rejects = 0
             if _converged:
                 self._freq_converged = True
                 _dbg('onNewData: allData.append')
@@ -410,9 +441,32 @@ class MainWindow(QMainWindow):
                 self.meta_eta3 = []
                 self._prev_V1b = None
                 self._small_step_count = 0
+                self._cycles_since_switch = 0
                 self.myprint(f'  V1_learned stale (|c|={abs(v4m):.3f})—reset to calcVsmall {self.V1:.5f}')
         else:
             self.myprint('  goodData=False — non-finite combined3 or V3/V4 overload, point discarded')
+            self._consecutive_rejects += 1
+            if self._consecutive_rejects >= 3:
+                # The feedback loop has likely diverged (e.g. a noisy low-SNR slope estimate
+                # drove V1 the wrong way and the bridge is now pinned at/over the digitizer's
+                # overload boundary). Retrying with the same corrupted steering state would
+                # just repeat the failure, so abandon it and restart from the theoretical
+                # balance estimate instead.
+                n_rejects = self._consecutive_rejects
+                if self.fsig in self.V1_learned:
+                    del self.V1_learned[self.fsig]
+                if self.fsig in self.Z1_learned:
+                    del self.Z1_learned[self.fsig]
+                self._started_from_V1_learned = False
+                self.V1 = self.calcVsmall(self.fsig, V2=self.V2)
+                self.meta_V1rb = []
+                self.meta_eta3 = []
+                self._prev_V1b = None
+                self._small_step_count = 0
+                self._cycles_since_switch = 0
+                self._consecutive_rejects = 0
+                self.myprint(f'  {n_rejects} consecutive overloads — '
+                              f'abandoning steering state, reset to calcVsmall {self.V1:.5f}')
         cur_sw = 0 if self.switch_normal else 1
         sw_str = 'straight' if self.switch_normal else 'cross'
         if not _converged:
@@ -427,6 +481,8 @@ class MainWindow(QMainWindow):
                     self.switch_normal = False
                     self.warmup_count = 0
                     self._small_step_count = 0
+                    self._cycles_since_switch = 0
+                    self._consecutive_rejects = 0
                     self.meta_V1rb = []
                     self.meta_eta3 = []
                     self._prev_V1b = None
@@ -460,6 +516,8 @@ class MainWindow(QMainWindow):
                             self._freq_converged = False
                             self._prev_V1b = None
                             self._small_step_count = 0
+                            self._cycles_since_switch = 0
+                            self._consecutive_rejects = 0
                             self.setf(self.flist[0])
                         else:
                             self.measuring = False
@@ -566,6 +624,9 @@ class MainWindow(QMainWindow):
         self.fsigold = -1
         self.warmup_count = 0
         self._small_step_count = 0
+        self._cycles_since_switch = 0
+        self._consecutive_rejects = 0
+        self._relay_conditioned = False  # trigger one aggressive relay-exercise burst on the first cycle
         self.switch_normal = True
         self._run_logged = False
         self.progressBar.setValue(0)
@@ -618,7 +679,9 @@ class MainWindow(QMainWindow):
             self.myprint("  [dbg] goagain: constructing Meas (precmd/configure_range)...")
             _dbg('goagain: constructing Meas (precmd/configure_range)...')
             prev_relay = getattr(getattr(self, 'mydvm', None), '_relay_position', None)
-            self.mydvm = Meas(self.mutex, self.Npts, self.rawdatadir, self.saverawdata, cur_fsamp, cur_nsamp, chunk_periods=chunk_periods, max_nhars=self.config.max_nhars, switch_normal=self.switch_normal, fit_cache=fit_cache, alpha=self.alpha, sg1=self._sg1, dvm=self._dvm, rm=self._rm, initial_relay_position=prev_relay, sat_threshold=self.sat_threshold)
+            condition_relay = not getattr(self, '_relay_conditioned', True)
+            self.mydvm = Meas(self.mutex, self.Npts, self.rawdatadir, self.saverawdata, cur_fsamp, cur_nsamp, chunk_periods=chunk_periods, max_nhars=self.config.max_nhars, switch_normal=self.switch_normal, fit_cache=fit_cache, alpha=self.alpha, sg1=self._sg1, dvm=self._dvm, rm=self._rm, initial_relay_position=prev_relay, sat_threshold=self.sat_threshold, condition_relay=condition_relay)
+            self._relay_conditioned = True  # only ever condition once per Start press, regardless of outcome
             self.myprint("  [dbg] goagain: Meas constructed")
             _dbg('goagain: Meas constructed')
             self.mydvm.moveToThread(self.thread)
@@ -630,6 +693,8 @@ class MainWindow(QMainWindow):
                 self.myprint(f"  {self.fsig/1000:.4g} kHz  fsamp={cur_fsamp/1000:.4g} kHz  ".center(64, '-'))
                 self.warmup_count = 0
                 self._small_step_count = 0
+                self._cycles_since_switch = 0
+                self._consecutive_rejects = 0
                 self._freq_converged = False
                 self.sblabel.setText(f"warming up at {self.fsig/1000:5.2f} kHz")
                 self.meta_V1rb = []
@@ -1023,8 +1088,11 @@ class MainWindow(QMainWindow):
             self.etaplots[0, j].canvas.draw()
 
     def nrMeas_for(self, f):
-        """Return the target number of accepted measurements for frequency f."""
-        return self.nrMeas * (10 if f >= 10000 else 1)
+        """Return the target number of accepted measurements for frequency f.
+        Below 10 kHz now requires 3 (was 1) so there is at least some within-frequency
+        averaging in the range where the relay/noise and overload risk are worst.
+        """
+        return self.nrMeas * (10 if f >= 10000 else 3)
 
     def calc_V1rb_best(self, decay=None, max_step_frac=None):
         if decay is None:

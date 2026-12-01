@@ -29,6 +29,7 @@ class CCC():
         self.decay = float(self.meas.get('DECAY', '0.85'))
         self.alpha = float(self.meas.get('ALPHA', '1.000'))
         self.convergence_count = int(self.meas.get('CONVERGENCECOUNT', '2'))
+        self.min_warmup_cycles = int(self.meas.get('MINWARMUPCYCLES', '2'))
         self.nellipse = int(self.meas.get('NELLIPSE', '8'))
         self.sat_threshold = float(self.meas.get('SATTHRESHOLD', '10.0'))
         self.max_nhars = int(self.meas.get('MAXNHARS', '10'))

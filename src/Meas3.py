@@ -84,13 +84,14 @@ class Meas(QObject):
     dataSetReady = pyqtSignal(CustomData.ThreeChannels)
     logMessage = pyqtSignal(str)
 
-    def __init__(self, mutex, NDpts, rawdatadir=r'c:\RAWDATA', saverawdata=False, fsamp=800000, nsamp=80000, chunk_periods=0, max_nhars=10, switch_normal=True, fit_cache=None, alpha=1.0, sg1=None, dvm=None, rm=None, initial_relay_position=None, sat_threshold=10.0):
+    def __init__(self, mutex, NDpts, rawdatadir=r'c:\RAWDATA', saverawdata=False, fsamp=800000, nsamp=80000, chunk_periods=0, max_nhars=10, switch_normal=True, fit_cache=None, alpha=1.0, sg1=None, dvm=None, rm=None, initial_relay_position=None, sat_threshold=10.0, condition_relay=False):
         self.bdraw = rawdatadir
         self.saverawdata = saverawdata
         self.chunk_periods = chunk_periods
         self.Nhars = max_nhars
         self.alpha = alpha
         self.sat_threshold = sat_threshold
+        self.condition_relay = condition_relay
         super().__init__()
         self.NDpts = NDpts
         self.Npts = NDpts
@@ -143,13 +144,33 @@ class Meas(QObject):
             self._dvmwrite('ROUT:CLOS '+s2)  # row1 clse col1 row4 close col 8
 #            self.dvm.write('ROUT:OPEN (@218,241)')  # row1 open col8 row4 open col 1
  #           self.dvm.write('ROUT:CLOS (@211,248)')  # row1 clse col1 row4 close col 8
+            closed_ch = s2
         else:
             self._dvmwrite('ROUT:OPEN '+s2)  # row1 open col1 row4 open col 8
             self._dvmwrite('ROUT:CLOS '+s1)  # row1 clse col8 row4 close col 1
 #            self.dvm.write('ROUT:OPEN (@211,248)')  # row1 open col1 row4 open col 8
 #            self.dvm.write('ROUT:CLOS (@218,241)')  # row1 clse col8 row4 close col 1
+            closed_ch = s1
         self._relay_position = switch_normal
+        self._verify_relay_closed(closed_ch)
         return True  # physical switch happened
+
+    def _verify_relay_closed(self, closed_ch):
+        """Best-effort closed-loop confirmation that the commanded relay actually closed.
+        Not all firmware/configurations support ROUT:CLOS? the same way, so this is
+        advisory only: a mismatch or a failed query is logged, never raised, and never
+        blocks the measurement.
+        """
+        try:
+            resp = self.dvm.query(f'ROUT:CLOS? {closed_ch}').strip()
+            vals = [v for v in resp.replace(',', ' ').split() if v]
+            if not vals or not all(v in ('1', '+1') for v in vals):
+                self.logMessage.emit(f'WARNING: matrix switch readback mismatch for {closed_ch}: {resp!r}')
+                _dbg(f'_verify_relay_closed: mismatch for {closed_ch}: {resp!r}')
+            else:
+                _dbg(f'_verify_relay_closed: confirmed closed for {closed_ch}: {resp!r}')
+        except Exception as e:
+            _dbg(f'_verify_relay_closed: readback query failed ({type(e).__name__}: {e}) — continuing without confirmation')
 
     def configure_range(self):
         """Set all four digitizer channels to the same range based on V2 amplitude at DAQ.
@@ -254,6 +275,28 @@ class Meas(QObject):
         self.isidle = False
         _dbg('start: entered')
         try:
+            if self.condition_relay:
+                # One-time, more aggressive conditioning burst at the very start of a run:
+                # many rapid open/close cycles to try to mechanically wipe/dislodge whatever
+                # is degrading the contact, before settling into the lighter per-cycle
+                # exercise below. Short (0.15 s) pauses here since this is just mechanical
+                # wiping, not aiming for full electrical settling on every intermediate flip.
+                _dbg('start: conditioning relay with rapid flips before first acquisition')
+                target_position = self.switch_normal
+                n_condition = 15
+                for i in range(n_condition):
+                    pos = target_position if i % 2 == 1 else not target_position
+                    self.switch(pos, force=True)
+                    self._stop_event.wait(0.15)
+                    if self._stop:
+                        return
+                self.switch(target_position, force=True)
+                self._stop_event.wait(1.0)
+                self.condition_relay = False
+                _dbg(f'start: relay conditioning done ({n_condition} flips)')
+                if self._stop:
+                    return
+
             # Exercise the matrix switch before every acquisition: flip to the
             # opposite position, settle 1 s, then flip (back) to the position
             # we actually want and settle 1 s again. The extra forced actuation
